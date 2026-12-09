@@ -1,0 +1,381 @@
+# Adapter plan: DeckCraft against the RFC-0020 contracts
+
+This page is the source for the next pass: it records what the app-side increments deliver, which
+of the six surfaces they meet and what stays for the contracts. The full inventory of the legacy
+branch (`crates/collab`, `crates/collab-proto`, `crates/collab-web`, `ui-egui/collab.rs`) is in
+`collab/pr16`, which remains the source and is not pushed.
+
+## First increment (2026-12-07)
+
+One new crate, `crates/collab-adapter` (workspace layer 6), carved onto a reachable fork base
+(`fork/main`, `48e22031`) instead of the rebased branch. The crate is not wired into the app: no
+existing crate, command or file format changes, and single-user mode is untouched. `collab/pr16`
+is the textual source for the cases, not a parent commit.
+
+### The seam (`contract.rs`)
+
+The RFC-0020 vocabulary, app-side, with no wire byte:
+
+- `Class` — `Command` or `Structural`, answered per operation. A structural set needs the head it
+  was authored against; a command may apply on any base.
+- `Scope` — the opaque lock target a session's lock table keys on: `presentation`, `slide:<key>`,
+  `shape:<key>.` The table itself belongs to the session contract and is not here.
+- `Role`/`RoleGate` — `owner`/`editor`/`viewer`; the host's `commenter` maps to `viewer`, never to
+  `editor`. The gate runs in the session before any engine call, so the backend — not the UI — is
+  the gate.
+- `Presence` — latest-wins per `(actor, kind)` (slide, shapes, cursor, viewport) on a logical
+  clock; never part of the version, journal or snapshot.
+- `Commit` — bytes → version/etag, with `CommitError::Conflict` for a stale etag (`409`). The
+  cabinet gets the built `.pptx`; a mismatch changes no etag and writes no bytes.
+- `Session`/`Applied` — ordered submission with `opId` dedup, a join version, an atomic apply
+  (all operations or none) and a journal.
+
+When the shared trait lands in `craft-libs`, it wraps this seam; it does not re-cut the adapter.
+
+### Change sets (`ops.rs`, `session.rs`)
+
+A `ChangeSet` carries `id`, the author, the base `version`, an `Origin` (edit/undo/redo) and an
+ordered list of `Op`s. Keys are session-scoped and derived from the runtime slide/shape ids
+(`keys.rs`): a reorder does not retarget an edit, and the writer's positional renumbering never
+sees them.
+
+| operation | class | engine command |
+|---|---|---|
+| `slideInsert {layout, at}` | structural | `slide.new` |
+| `slideDelete {slide}` | structural | `slide.delete` |
+| `slideMove {slide, to}` | structural | `slide.move` |
+| `shapeInsert {slide, preset, rect, text?}` | structural | `shape.insert` |
+| `shapeDelete {shape}` | structural | `edit.delete` |
+| `textSet {shape, text}` | command | `text.set` |
+
+Delegation is the rule: the adapter resolves the key to the model id, puts the engine selection on
+the addressed slide (so a replica whose own active slide differs applies the same operation), and
+runs the command. A slide insert has no addressed slide, so it anchors the selection on the slide
+before the insertion point (`at - 1`, clamped to the document): `slide.new` takes the master from
+the selection, and a document-derived index resolves the same layout name to the same master on
+every replica. The session also clears the engine's local "set as default" shape look, because
+`shape.insert` would otherwise paint a new shape with a look that is local and absent from the
+change set; a look that has to travel is a formatting operation, not part of this increment.
+It never edits the model itself and never re-encodes a part it does not model.
+A refused set is rolled back to the `Arc<Presentation>` taken before its first operation.
+
+## Second increment (2026-12-08)
+
+On top of the first increment, still one crate and no wire byte:
+
+- **Lock-free `Texts`.** `TextInsert { shape, at, text }` and `TextDelete { shape, from, to }` are
+  commands addressed by a whole-body character offset (a paragraph break is one character, RFC
+  §4.4). The session rebases an offset against the journal entries accepted after its base:
+  insertions at or before it push it right, a deletion before it pulls it left, a point inside a
+  removed range collapses to the range's start, and ties go to the earlier operation. An
+  insertion advances an offset by the length the engine writes after normalizing `\r\n`/`\r` to
+  one break, and an insertion past the end is clamped against the body each set step sees and
+  journaled at that effective offset, so a second caret at the end ties with the first. When a set carries several edits to one body, a
+  concurrent step is moved through the earlier steps of the same set before the offsets are
+  compared, so a batch keeps its order. Two people typing at one caret both keep their text, and
+  an empty range is refused as `Invalid` instead of moving to another span. A whole-body
+  `TextSet` that arrived after the base makes an older offset meaningless, so that step is
+  `Stale` (retryable, hint = head) and the author resyncs — unless the target was since deleted,
+  which is a tombstone, not a stale base (see guarantee 1). The journal records the set as
+  applied (`version` = the head it was rebased onto), so a replay cannot move an offset twice.
+  Preserving a concurrent insertion strictly inside an explicitly deleted range needs the CRDT
+  `Texts` contract behind this address; until it lands the transform widens the deletion and
+  every replica still converges on the same (removed) result.
+- **Recoverable copy (guarantee 1).** When a structural step removed the addressed shape or its
+  slide, a late text step is still refused as `Dead` and moves nothing, but the refusal carries
+  `RecoveredText { shape, text }` — the characters the refused step typed (or the whole body of a
+  `TextSet`) — so the host can offer them for pasting elsewhere. A set is atomic: if a later step
+  hits a tombstone, the earlier steps are rolled back and the copy is the refused step's text; the
+  author resubmits the rest. A deletion carries nothing new. The typed text is never applied to
+  another object and never enters the journal.
+- **Determinism.** A collaborative session disables local AutoCorrect, smart quotes and
+  as-you-type lists: the same typed characters must not become different text on two replicas.
+
+Rebase transform and offset helpers live in `src/texts.rs`; the CRDT/`Texts` contract still
+arrives behind this address, not as a local fork.
+
+## Third increment (2026-12-08)
+
+On top of the second, still one crate and no wire byte:
+
+- **Run formatting at an offset.** `TextFormat { shape, from, to, format }` applies the final
+  run properties in `RunFormat` — `font`, `size`, `bold`, `italic`, `underline`, `strike`,
+  `color`, `highlight`, `caps` — to the characters in `[from, to)` of a shape's body. The span is
+  rebased exactly like a delete's: an insertion at or before it pushes both ends right, a
+  deletion before it pulls them left, and a concurrent formatting step moves nothing. The engine's
+  own `format.*` commands are the write path, so the model is formatted as the single-user path
+  formats it; the step is applied only to an explicit non-empty span, never to the word at a
+  caret. An empty span, a step that names no property, or a span a concurrent edit collapsed is
+  `Invalid`; a span older than a whole-body `TextSet` is `Stale` with hint = head. Values are
+  absolute, so the last accepted author's values stay on the shared characters and every replay
+  reaches the same runs.
+- **Table-cell text.** `CellSet`, `CellInsert`, `CellDelete` and `CellFormat` carry a `CellKey`
+  (row, column) and address the cell's own body with the same whole-body offsets and the same
+  journal rebase as a shape body. A cell step is scoped to its shape in the lock table and never
+  touches the shape's own body or a neighbouring cell. A cell removed by a structural row/column
+  step is a tombstone (`Dead`), and a late cell insert or whole-cell set is refused with
+  `RecoveredText`, which now names the cell (guarantee 1). Like `TextSet`, `CellSet` on a live
+  cell keeps the first run's formatting (the engine's `text.set`).
+
+Run formatting and cells need no lock; they plug into the same `Session::apply` path as all other
+steps, so an authoritative room and a replica converge on the same document.
+
+## Fourth increment (2026-12-08)
+
+On top of the third, still one crate and no wire byte:
+
+- **The `Texts` contract behind the offset address.** `src/texts.rs` now keeps a replicated
+  character sequence per body: every character gets a stable id, `born` at the version that
+  inserted it and `deleted` at the version that removed it. A whole-body `TextSet`/`CellSet`
+  tombstones the old sequence and appends the new one. The offset on the wire is unchanged; the
+  session resolves it against the ids visible at the author's `base`, so the author's coordinates
+  survive concurrent edits.
+- **A deletion names characters, it does not widen a range.** The authored span is mapped to ids
+  and each named id is tombstoned; a concurrent insertion strictly inside the span is not named
+  and survives as its own visible run, so a delete is applied as several engine ranges when a
+  new character sits between the old ones. Formatting uses the same named ids, so a concurrent
+  insertion inside a formatted span is left unformatted.
+- **An insertion is placed before its base successor.** Two inserts at one caret stay in arrival
+  order, a batch keeps its sequential offsets, and a paste past the end lands at the end on every
+  replica. The effective head-relative offset is written back into the step, so the stored journal
+  replays against the head it was accepted on without a second transform.
+- **Table cells share the contract.** A cell is a body keyed by `(shape, cell)`; the same ids,
+  tombstones and runs apply, and a step on the shape's own body never touches a cell.
+
+The sequence is deterministic from the ordered journal; the mature shared `craft-crdt` backend
+plugs into the same address when it lands. This increment is that seam, not a second CRDT on the
+wire.
+
+## Fifth increment (2026-12-08)
+
+On top of the fourth, still one crate and no wire byte of its own:
+
+- **Per-actor undo and redo over the journal.** Each accepted edit records, for every object it
+  touched, the exact **before** and **after** image: a whole text body (runs, formatting,
+  paragraph properties), a whole top-level shape (its group, text and formatting) or a whole slide
+  (layout, notes, shapes). Undo is a new ordered set that puts the before image back; redo puts the
+  after image back. It is sent with `base = head` and applied through the same `Session::apply`
+  path as any edit, so a replica converges on it.
+- **A crossing edit refuses the undo.** Before an undo (or a redo) applies, every touched object
+  must still hold the image the step left. If another participant changed one of them, the answer
+  is `UndoConflict` and neither the document nor the stack moves. The rule is per object, not per
+  document: two people typing in two table cells do not block each other's undo; two people
+  typing in one body do. A new edit clears its author's redo branch and every other actor's redo
+  entries on the objects it touched.
+- **Restores are reserved.** `SlideRestore`, `ShapeRestore` and `BodyRestore` carry an exact model
+  value, so an ordinary edit may not contain one (it would bypass every command's validation). A
+  history move carries only restores and names the journal step it moves (`HistoryMove`), which
+  lets a room that replays its journal rebuild the same stacks; a replica that joined without the
+  earlier edits applies the restores and keeps no stack.
+- **The text sequence follows the restore.** A restored body is a whole-body replacement for
+  `Texts` too: its live characters are tombstoned at the accepting version and the new ones are
+  born there, so a concurrent offset step is judged against what its author saw instead of
+  landing on a fresh sequence. A restore of a shape nested in a group is a history **barrier**:
+  it keeps its place in the stack (an older step is never undone across it) but cannot restore
+  the nested slot exactly.
+- **Exactness needs the engine's edit path.** A restore writes the model through
+  `deckcraft_engine::Session::edit`, the same copy-on-write path commands use, so group refit and
+  connector routing still run; the whole set is rolled back if a later operation fails. The shared
+  `craft-libs` restore commands (`shape.setField`, `shape.restore`, `slide.restore`) replace this
+  internal call when the contracts land without changing the wire.
+
+## Sixth increment (2026-12-08)
+
+On top of the fifth, still one crate and no wire byte of its own:
+
+- **The scope-lock table (`locks.rs`).** RFC-0020's structured-command half: a TTL'd,
+  refreshable, opaque [`Scope`] lock the room holds for one session. `LockTable::acquire` grants
+  a free or expired scope to its new holder and extends it for the same session; a live foreign
+  lock answers `LockError { holder, expires_at }` and is left untouched. `refresh` extends only a
+  lock the session already holds — it is not an acquire, so a peer that lost its lock learns that
+  instead of silently taking over. `release` drops one scope, `release_actor` drops every lock of
+  a session and is the *session end*, never a socket close: a reconnect reacquires under the same
+  identity and keeps its locks. The table has no timer — `now` is a caller-supplied tick, so the
+  behaviour is deterministic and the room decides whether its clock is wall time or a counter.
+- **The structured path in the session.** `Session::submit_locked` checks the room's table before
+  it applies a set: every `Class::Structural` operation must be covered by a live lock the
+  authoring session holds, and a set that arrives without it is `Locked` (retryable) with the
+  document and the version untouched. `Class::Command` — text and table-cell offsets, run
+  formatting, a restore — passes freely: that is the lock-free path, and a text step in a shape
+  another session has structurally locked still applies. `Session::acquire_lock` gates a viewer
+  out of a write lock; `apply_remote` never re-checks the table, because a replica applies what
+  the room accepted.
+- **The presence transport frame (`presence.rs`).** The socket stays outside this crate; the data
+  half is here. `PresenceFrame` is the batch a peer encodes, the relay passes through opaque and
+  fans out. `Presence::handoff` is the state a joining peer is handed (no journal replay);
+  `Presence::merge` folds a frame latest-wins per `(actor, kind)`, ignores an older or equal tick,
+  and is idempotent under duplicate or reordered frames; `publish_frame` carries one peer's own
+  values and `remove_actor` drops a disconnected peer. Presence is never journaled, never in a
+  snapshot and never moves the version, and it needs no edit permission — a viewer publishes too.
+- **No local timer and no host.** The wall clock and the `craft_ui::presence::PresenceBar`
+  projection stay with the host. The shared `craft-libs` session contract replaces the lock table
+  and the frame layout without changing the seam.
+
+## Seventh increment (2026-12-08)
+
+On top of the sixth, still one crate and no wire byte the host owns:
+
+- **Snapshots (`snapshot.rs`).** A [`Snapshot`] is the serialisable image of the room: the base
+  document the journal starts from, that base's version, the accepted change sets after it, the
+  version they reach and the cabinet etag. `Session::snapshot` takes it; `Session::restore`
+  rebuilds the room by replaying the journal onto the stored base through the same `apply_remote`
+  path a live replica uses, so the replicated `Texts` sequence and the per-actor undo stacks are
+  rebuilt, not trusted from bytes. A restored head that does not match the image is refused as
+  `Invalid`. `Session::compact` folds the journal into the base at the current version and re-seeds
+  the character sequence from the head; applied ids are kept so an in-flight resend stays
+  idempotent, while the per-actor history is dropped (documented loss).
+- **The sink (`snapshot.rs`).** The adapter never touches the file system. `CommitSink` is the
+  host's durable store (`load`/`save` of one current image); `save_session`/`load_session` and
+  `Snapshot::save_to`/`load_from` put the encoded bytes behind it. `SnapshotError` carries the
+  host's own error unchanged and adds only the two modes the adapter owns (encode, replay). The
+  same JSON bytes go to the cabinet, sit on disk, or feed the host bridge.
+- **The web host bridge (`host.rs`).** `Host` owns the authoritative room — a `Session` and the
+  room's `LockTable` — and is the transport seam: `receive(peer, frame, now)` dispatches a decoded
+  `HostFrame`, `welcome` answers a join with the version, the presence handoff and a replayable
+  snapshot, `acquire`/`release`/`leave` carry the lock lifecycle. A join is answered with a
+  `Welcome`; a business refusal (locked structural step, viewer write) comes back as `Rejected`
+  rather than a Rust error, so the host relays it. `HostFrame` encodes both halves to the same
+  bytes; the socket, the relay and the JWT exchange stay outside this crate.
+- **Presence stays ephemeral.** It is not in a snapshot and not replayed; the join handoff and the
+  fan-out carry the live values only.
+
+## The six surfaces after this increment
+
+1. **Session.** Ordered sets, `opId` dedup, join version and the structural base check are in;
+   per-actor undo and redo are journal moves whose `UndoConflict` refusal is in. The scope-lock
+   table is in as the room's structured-command gate (`LockTable` + `Session::submit_locked`); the
+   lock-free `crdt.*` passthrough is the remaining session item and waits for the shared contract.
+2. **Presence.** Latest-wins state is in and moves no version; the transport frame (`PresenceFrame`,
+   `handoff`, `merge`) is in as the data half. The socket and relay stay outside. The participant
+   panel and remote carets are in `crates/ui-egui/src/presence.rs` over a host-built projection of
+   `Presence` (names, roles, slide and caret geometry); the module does not depend on the adapter,
+   so the shared `craft-libs` `PresenceBar` contract can replace it.
+3. **Texts.** Whole-body `textSet`/`cellSet`, offset-addressed `textInsert`/`textDelete`, run
+   formatting (`textFormat`, `cellFormat`) and the `Texts` sequence behind the address are in
+   with the deleted-scope recoverable copy (guarantee 1). Concurrent inserts inside a deleted or
+   formatted span survive. The shared mature CRDT backend is the remaining step; the local
+   sequence is the seam it plugs into.
+4. **The deck model.** Edits go through engine commands only; opaque content, kept parts and
+   inheritance stay with the engine. File identity and session identity stay separate.
+5. **Commit and the cabinet.** `Session::commit` builds the package with `deckcraft_pptx::export`
+   and applies the etag compare-and-set; `Conflict` keeps the previous version. A snapshot carries
+   the base document, journal and etag behind a `CommitSink`, and `Session::compact` bounds the
+   journal. The cabinet callback and the desktop "save to cabinet" command remain outside this
+   repository; the sink is the seam they plug into.
+6. **Roles.** The viewer is refused at the session and still receives; the owner-only close is
+   part of the seam (`Role::may_close`) and lands with the room.
+7. **The host bridge.** `Host` dispatches `HostFrame`s into the session and the lock table and
+   frames the answers back; the socket, relay and JWT stay with the host.
+
+## The presence panel and remote carets (2026-12-08)
+
+The adapter's presence has a UI half now, in the application's UI crate rather than next to the
+session: `crates/ui-egui/src/presence.rs`. `PresenceView` is the projection the host keeps up to
+date: `LinkState` and version, the write gate, the local actor, a `Participant` row per peer
+(actor, name, role, colour, 1-based slide, focus) and `RemoteMark`s (a selected shape's four
+corners and the text caret, in slide coordinates). The host builds it from `Session::presence()`
+and `RoleGate` and passes it to `show(ui, &view)` for the `participants` task-pane contents and to
+`paint(painter, &view, to_screen)` for the canvas. The module depends only on `egui` and
+`deckcraft-geom` — not on the adapter — so the shared `craft-libs` contract can replace the
+adapter without touching the UI. It is exported but not wired into the application yet (the
+adapter is not either), so single-user mode is unchanged.
+
+- **Accessibility.** The list is `Role::List` / `Role::ListItem`; every row's accessible name is
+  the participant, their role, slide and focus (`Participant::accessible_label`). Rows are
+  keyboard-focusable, and Enter or Space returns a `FocusRequest` the host drains to show that
+  peer's slide. A viewer sees "View only: editing is disabled."; the write refusal stays in the
+  adapter.
+- **Remote carets.** `paint` draws each peer's frame, caret and name label in their colour over
+  the slide; it is a no-op while the projection is off.
+- **Tests.** `crates/ui-egui/src/presence_tests.rs` is the kittest contract: the named list and
+  rows, the view-only note, keyboard focus and Enter activation, the painted frame/caret/label in
+  the peer's colour, and no panel when the projection is off.
+
+## Conformance (`tests/conformance.rs`)
+
+Ported by name and assertion from the branch's `two_clients.rs` and `restarted_room.rs`, run
+headless against two `deckcraft-engine` replicas:
+
+- two clients converge on a slide insert, a shape insert and a text set;
+- a room restarted from the same file replays its journal to the same document and version;
+- a structural step authored against an old head is refused (`Stale`, retryable, hint = head) and
+  moves nothing; the retry on the head succeeds;
+- a viewer is refused at the session (`Forbidden`) and still applies the editor's accepted set;
+- a commit `409` keeps the original etag and version; a matching etag commits;
+- presence is latest-wins and moves no version; a late text step on a deleted slide is `Dead`;
+- two inserts at one caret both survive and the replicas converge; a delete re-based past an
+  earlier insert removes the characters it meant, not the new ones;
+- a late insert on a deleted shape is `Dead` with the typed text in `RecoveredText`, moves no
+  version and leaves every replica's document equal; an offset edit based before a whole-body
+  replace is `Stale` with hint = head;
+- run formatting at an offset converges on both replicas; a span authored before a concurrent
+  insert still covers the characters it named, and a span collapsed by a concurrent delete is
+  `Invalid` on a live body; a formatting step based before a whole-body replace is `Stale`;
+- a concurrent insert strictly inside a deleted range survives (`"X"` remains after the named
+  `"Hello"` is tombstoned) on both replicas; a concurrent insert inside a formatted span is not
+  formatted;
+- two clients typing in one table cell both keep their text and the other cells stay untouched;
+  a cell formatting step changes only its own cell's runs; a late cell insert on a deleted table
+  is `Dead` with the text and the cell in `RecoveredText`;
+- an author's text insert is undone to the before image and redone, and both replicas converge on
+  each set; a peer's edit in the same body answers `UndoConflict` and moves nothing, while a peer
+  in another table cell does not block the undo; a whole-body set, a formatting step, a shape
+  delete and a slide insert each come back from their exact image; a peer's edit of an inserted
+  shape refuses the undo; a peer's edit clears the author's redo branch; a restore is refused as
+  an ordinary edit; a room that replays its journal reaches the same document, version and
+  per-actor history;
+- a structural step without its scope lock is `Locked`, moves nothing and applies once the lock is
+  taken; a second session is refused while the lock is held and takes it after expiry; a
+  reconnect under the same session refreshes its lock and a refused refresh of a foreign lock
+  moves nothing; a viewer cannot take a write lock; a text step applies while another session holds
+  the shape lock (the lock-free path);
+- a presence frame survives encode/decode, merges latest-wins and ignores a duplicate or older
+  tick; a joining peer is handed the current presence and a disconnected peer is removed; presence
+  never moves the version, needs no edit permission and is not replayed from the journal;
+- a snapshot round-trips through its bytes and restores to the same document, version and cabinet
+  etag; the restored room rebuilds the actor's history and undoes the same step as the live room;
+  an image whose journal reaches another version is refused as `Invalid`; the image stores and
+  loads through an in-memory `CommitSink`;
+- compaction folds the journal into the base at the current version, an edit authored against the
+  compacted head still applies and two rooms converge, and a compacted snapshot restores without a
+  journal;
+- the host bridge answers a join with the version, the presence handoff and a replayable snapshot,
+  refuses an unlocked structural step as `Locked` and applies it once the lock is taken, refuses a
+  viewer as `Forbidden` while letting it publish presence, and drops an actor's locks and presence
+  on `Leave`; a `HostFrame` round-trips through its bytes.
+
+## Deliberately not here
+
+Grouping, z-order, paragraph and shape-level formatting, table structure (rows, columns, merges,
+fills), charts, SmartArt, media, notes, the shared `craft-crdt` backend, and the socket/relay and
+JWT exchange themselves (the `Host` data half is in). They need the contract surface, not a local
+fork; the next increments above are the order.
+
+## The fork base (2026-12-08)
+
+The lint that kept the fork CI red lived in the base, not the adapter. `fork/main` now carries it
+(fork PR `copoka/deckcraft#3`, merge `dcc39cb3`): `needless_bool` in `crates/hevc/src/filter.rs`
+and `crates/pptx/src/opc.rs` is fixed with no behaviour change, and the push CI on `main` is green.
+`gate/adapter-increment1`, rebased onto that base (`git rebase --onto fork/main 48e22031`), is
+**8/8** in run `47968155044` (head `0d3b6763`) — the adapter is green once the base is fixed.
+
+The PR branch keeps the upstream-shaped, mergeable diff: `origin/main 680f2bb9` deleted
+`crates/hevc` and `crates/pptx/src/opc.rs`, so folding the base fix into #2791 would be a
+modify/delete conflict. The next increments are further commits on that branch (so #2791 stays the
+single artifact) and are rebased onto `fork/main` only in the gate branch; nothing in the adapter
+touches the deleted files.
+
+## Verification
+
+`cargo xtask ci` is not run on the build host: `agents` refused the configured key on 2026-12-07
+and again on 2026-12-08 (`~/.ssh/id_craft_build` is absent and the password path answers
+`Permission denied`). The verdict is fork CI on a gate branch rebased onto `fork/main dcc39cb3`,
+so the upstream-shaped branch does not carry the fork-base lint. The third increment ran on
+`gate/adapter-increment3`, head `4e6b73cc`, run `47979439051` — `8/8: fmt, pdf-deps, clippy, tests, doctests, assets, layers, wasm`. The fourth increment ran on
+`gate/adapter-increment4`, head `6841e749`, run `47991844103` — all 8 steps passed. The fifth
+ran on `gate/adapter-increment5`, head `4169966f`, run `48004653313` — all 8 steps passed. The sixth
+ran on `gate/adapter-increment6`, head `e208448b`, run **48009772072** — **success** (font-pin plus
+the gate: fmt, pdf-deps, clippy, tests, doctests, assets, layers, wasm). The seventh ran on
+`gate/adapter-increment7`, head `eb4daa80`, run **`48015015729`** — **success** (font-pin and the
+gate). No `.github/workflows` file is touched (`git diff --name-only <base>..HEAD -- .github/workflows` is
+empty).

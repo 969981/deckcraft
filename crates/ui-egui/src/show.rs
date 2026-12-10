@@ -118,8 +118,26 @@ struct Key {
     hidden: Vec<ShapeId>,
     /// Clicks played of each triggered animation (what the shapes look like when none is running).
     plays: Vec<(ShapeId, usize)>,
+    /// When the steps of the triggered sequences were started, in click order (trigger, step, at).
+    /// Effects of different triggers apply in this order, so a reconstruction matches what the
+    /// slide showed rather than the Animation Pane's order.
+    stamps: Vec<(ShapeId, usize, u64)>,
     /// The frames animated GIFs show.
     gif: u64,
+}
+
+impl Key {
+    /// The trigger plays this key recorded, for redrawing the slide in the state it was shown in.
+    /// Elapsed time is not recorded: fully played steps stay done; a step still playing resets to
+    /// not started, as the key cannot say how far into it the slide had got.
+    fn shown_plays(&self) -> Vec<TriggerPlay> {
+        self.plays.iter().map(|&(trigger, step)| TriggerPlay { trigger, step, t: 0.0 }).collect()
+    }
+
+    /// The trigger stamps this key recorded, in the click order they were started in.
+    fn shown_stamps(&self) -> Vec<StepStamp> {
+        self.stamps.iter().map(|&(trigger, step, at)| StepStamp { trigger, step, at }).collect()
+    }
 }
 
 /// What a slide's backdrop was rendered for.
@@ -133,6 +151,11 @@ pub(crate) struct BackKey {
 struct Transition {
     /// The slide left behind, whose shapes Morph matches.
     from: Option<usize>,
+    /// The frame the departing slide was shown with when the transition started: it leaves with
+    /// that picture, so shapes whose entrance animations were never triggered do not flash while
+    /// the slide fades out. `None` when no picture was prepared for it (a preview, or the show's
+    /// first frames): the slide then leaves fully built.
+    old: Option<frames::FrameKey>,
     /// The time of the key press. A hidden show, which draws nothing, expires the transition
     /// from it.
     start: f64,
@@ -264,7 +287,7 @@ impl Show {
             .map(|t| (t.kind.clone(), t.option.clone(), t.duration_ms as f64 / 1000.0))
             .unwrap_or(("none".into(), String::new(), 0.0));
         self.trans = if kind != "none" && dur > 0.0 && !doc.show.without_animation {
-            Some(Transition { from, start: now, clock: None, primed: false, kind, option, dur, reverse: false })
+            Some(Transition { from, old: None, start: now, clock: None, primed: false, kind, option, dur, reverse: false })
         } else {
             None
         };
@@ -491,7 +514,10 @@ impl Show {
                 // reversed Morph.
                 let reverse = back && kind != "morph";
                 self.trans = if kind != "none" && dur > 0.0 && !doc.show.without_animation {
-                    Some(Transition { from, start: now, clock: None, primed: false, kind, option, dur, reverse })
+                    // Capture the departing slide's picture before the next prepare overwrites
+                    // it: the transition must carry the slide off in the state it was shown in.
+                    let old = self.frames.shown_frame(from);
+                    Some(Transition { from, old, start: now, clock: None, primed: false, kind, option, dur, reverse })
                 } else {
                     None
                 };
